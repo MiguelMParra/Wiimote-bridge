@@ -3,6 +3,7 @@ package br.com.miguel.wiimotionbridge;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.io.File;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -18,19 +19,47 @@ public class SensorUserService extends ISensorService.Stub {
     private Process motionProcess;
     private Process accelProcess;
 
-    private Thread motionThread;
-    private Thread accelThread;
+    private volatile int rx, ry, rz;
+    private volatile int ax, ay, az;
 
-    private volatile int rx = 0, ry = 0, rz = 0;
-    private volatile int ax = 0, ay = 0, az = 0;
+    private String findDevice(String expectedName) throws Exception {
+        Process p = new ProcessBuilder(
+            "/system/bin/getevent", "-lp"
+        ).redirectErrorStream(true).start();
+
+        BufferedReader reader = new BufferedReader(
+            new InputStreamReader(p.getInputStream())
+        );
+
+        String line;
+        String currentPath = null;
+
+        while ((line = reader.readLine()) != null) {
+            if (line.startsWith("add device")) {
+                currentPath = line.substring(
+                    line.indexOf(":") + 2
+                ).trim();
+            }
+
+            if (line.contains("name:") && line.contains(expectedName)) {
+                reader.close();
+                p.destroy();
+                return currentPath;
+            }
+        }
+
+        reader.close();
+        p.destroy();
+        return null;
+    }
 
     private void updateDisplay() {
         latest =
-            "MOTIONPLUS (event15)\n" +
+            "MOTIONPLUS\n" +
             "RX: " + rx + "\n" +
             "RY: " + ry + "\n" +
             "RZ: " + rz + "\n\n" +
-            "ACELERÔMETRO (event12)\n" +
+            "ACELERÔMETRO\n" +
             "AX: " + ax + "\n" +
             "AY: " + ay + "\n" +
             "AZ: " + az;
@@ -40,37 +69,48 @@ public class SensorUserService extends ISensorService.Stub {
     public synchronized void startReading() {
         if (reading) return;
 
-        reading = true;
-
         try {
+            String motion = findDevice(
+                "Nintendo Wii Remote Motion Plus"
+            );
+
+            String accel = findDevice(
+                "Nintendo Wii Remote Accelerometer"
+            );
+
+            if (motion == null || accel == null) {
+                latest = "Sensores não encontrados.\nMotionPlus: "
+                    + motion + "\nAcelerômetro: " + accel;
+                return;
+            }
+
             motionProcess = new ProcessBuilder(
-                "/system/bin/getevent", "-lt",
-                "/dev/input/event15"
+                "/system/bin/getevent", "-lt", motion
             ).redirectErrorStream(true).start();
 
             accelProcess = new ProcessBuilder(
-                "/system/bin/getevent", "-lt",
-                "/dev/input/event12"
+                "/system/bin/getevent", "-lt", accel
             ).redirectErrorStream(true).start();
 
-            motionThread = new Thread(
-                () -> readLoop(motionProcess, true),
-                "WiiMotion-MotionPlus"
+            reading = true;
+
+            latest = "Sensores encontrados!\nMotionPlus: "
+                + motion + "\nAcelerômetro: " + accel;
+
+            Thread motionThread = new Thread(
+                () -> readLoop(motionProcess, true)
             );
 
-            accelThread = new Thread(
-                () -> readLoop(accelProcess, false),
-                "WiiMotion-Accelerometer"
+            Thread accelThread = new Thread(
+                () -> readLoop(accelProcess, false)
             );
 
             motionThread.start();
             accelThread.start();
 
-            latest = "Lendo MotionPlus e acelerômetro...";
-
         } catch (Exception e) {
             stopReading();
-            latest = "Erro ao iniciar sensores: " + e;
+            latest = "Erro: " + e;
         }
     }
 
@@ -109,9 +149,7 @@ public class SensorUserService extends ISensorService.Stub {
             }
 
         } catch (Exception e) {
-            if (reading) {
-                latest += "\nErro: " + e.getMessage();
-            }
+            if (reading) latest += "\nErro: " + e.getMessage();
         }
     }
 
