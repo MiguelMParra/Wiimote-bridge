@@ -3,7 +3,6 @@ package br.com.miguel.wiimotionbridge;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.io.File;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -21,6 +20,9 @@ public class SensorUserService extends ISensorService.Stub {
 
     private volatile int rx, ry, rz;
     private volatile int ax, ay, az;
+
+    private final int[] min = {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE};
+    private final int[] max = {Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
 
     private String findDevice(String expectedName) throws Exception {
         Process p = new ProcessBuilder(
@@ -53,6 +55,42 @@ public class SensorUserService extends ISensorService.Stub {
         return null;
     }
 
+    private void resetCalibration() {
+        synchronized (min) {
+            for (int i = 0; i < 3; i++) {
+                min[i] = Integer.MAX_VALUE;
+                max[i] = Integer.MIN_VALUE;
+            }
+        }
+    }
+
+    private void updateCalibration(String axis, int value) {
+        int index = axis.equals("RX") ? 0 : axis.equals("RY") ? 1 : 2;
+
+        synchronized (min) {
+            if (value < min[index]) min[index] = value;
+            if (value > max[index]) max[index] = value;
+        }
+    }
+
+    private String calibrationText() {
+        synchronized (min) {
+            String[] names = {"RX", "RY", "RZ"};
+            StringBuilder result = new StringBuilder();
+
+            for (int i = 0; i < 3; i++) {
+                result.append(names[i])
+                    .append(": mínimo ")
+                    .append(min[i] == Integer.MAX_VALUE ? "--" : min[i])
+                    .append(" | máximo ")
+                    .append(max[i] == Integer.MIN_VALUE ? "--" : max[i])
+                    .append("\n");
+            }
+
+            return result.toString();
+        }
+    }
+
     private void updateDisplay() {
         latest =
             "MOTIONPLUS\n" +
@@ -62,7 +100,9 @@ public class SensorUserService extends ISensorService.Stub {
             "ACELERÔMETRO\n" +
             "AX: " + ax + "\n" +
             "AY: " + ay + "\n" +
-            "AZ: " + az;
+            "AZ: " + az + "\n\n" +
+            "CALIBRAÇÃO MOTIONPLUS\n" +
+            calibrationText();
     }
 
     @Override
@@ -70,6 +110,8 @@ public class SensorUserService extends ISensorService.Stub {
         if (reading) return;
 
         try {
+            resetCalibration();
+
             String motion = findDevice(
                 "Nintendo Wii Remote Motion Plus"
             );
@@ -137,6 +179,9 @@ public class SensorUserService extends ISensorService.Stub {
                         case "RY": ry = value; break;
                         case "RZ": rz = value; break;
                     }
+
+                    updateCalibration(axis, value);
+
                 } else {
                     switch (axis) {
                         case "RX": ax = value; break;
@@ -167,7 +212,8 @@ public class SensorUserService extends ISensorService.Stub {
             accelProcess = null;
         }
 
-        latest = "Leitura parada.";
+        latest = "Leitura parada.\n\nCALIBRAÇÃO MOTIONPLUS\n"
+            + calibrationText();
     }
 
     @Override
