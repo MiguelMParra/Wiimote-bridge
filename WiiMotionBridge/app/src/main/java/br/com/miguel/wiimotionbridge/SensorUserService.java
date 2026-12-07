@@ -94,3 +94,144 @@ public class SensorUserService extends ISensorService.Stub {
 
                 calibrateIfNeeded();
             }
+
+            if (running) status = "Leitura encerrada: verifique o dispositivo " + DEVICE;
+        } catch (Exception e) {
+            if (running) status = "Erro ao ler " + DEVICE + ": " + e.getMessage();
+        } finally {
+            try {
+                if (reader != null) reader.close();
+            } catch (Exception ignored) { }
+            Process p = motionProcess;
+            motionProcess = null;
+            if (p != null) p.destroy();
+        }
+    }
+
+    private void calibrateIfNeeded() {
+        if (calibrated) return;
+
+        // A calibração usa uma média móvel simples dos valores em repouso.
+        long elapsed = SystemClock.elapsedRealtime() - calibrationStart;
+        if (elapsed < CALIBRATION_MS) {
+            float a = 0.02f;
+            biasX += (rx - biasX) * a;
+            biasY += (ry - biasY) * a;
+            biasZ += (rz - biasZ) * a;
+        } else {
+            calibrated = true;
+            status = "Calibrado - enviando orientação";
+        }
+    }
+
+    private void sendOrientation() {
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket();
+            InetAddress destination = InetAddress.getByName(TARGET_IP);
+            byte[] packetData = new byte[PACKET_SIZE];
+            ByteBuffer packet = ByteBuffer.wrap(packetData).order(ByteOrder.LITTLE_ENDIAN);
+
+            long lastUpdate = SystemClock.elapsedRealtime();
+            while (running) {
+                long now = SystemClock.elapsedRealtime();
+                float dt = (now - lastUpdate) / 1000f;
+                lastUpdate = now;
+                if (dt > 0.05f) dt = 0.05f;
+                if (dt < 0f) dt = 0f;
+
+                if (calibrated) {
+                    // Linux MotionPlus: RX=yaw, RY=roll, RZ=pitch.
+                    float wx = (ry - biasY) / GYRO_UNITS_PER_DPS * DEG_TO_RAD;
+                    float wy = (rz - biasZ) / GYRO_UNITS_PER_DPS * DEG_TO_RAD;
+                    float wz = (rx - biasX) / GYRO_UNITS_PER_DPS * DEG_TO_RAD;
+                    integrateQuaternion(wx, wy, wz, dt);
+                    writePacket(packet, destination, socket);
+                }
+
+                Thread.sleep(SEND_INTERVAL_MS);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            if (running) status = "Erro UDP: " + e.getMessage();
+        } finally {
+            if (socket != null) socket.close();
+        }
+    }
+
+    private synchronized void integrateQuaternion(float wx, float wy, float wz, float dt) {
+        float halfDt = 0.5f * dt;
+        float nw = qW + (-qX * wx - qY * wy - qZ * wz) * halfDt;
+        float nx = qX + ( qW * wx + qY * wz - qZ * wy) * halfDt;
+        float ny = qY + ( qW * wy - qX * wz + qZ * wx) * halfDt;
+        float nz = qZ + ( qW * wz + qX * wy - qY * wx) * halfDt;
+
+        float norm = (float) Math.sqrt(nw * nw + nx * nx + ny * ny + nz * nz);
+        if (norm < 0.000001f) return;
+        qW = nw / norm;
+        qX = nx / norm;
+        qY = ny / norm;
+        qZ = nz / norm;
+    }
+
+    private void writePacket(ByteBuffer packet, InetAddress destination, DatagramSocket socket)
+            throws Exception {
+        packet.clear();
+        packet.putInt(MAGIC_KBQ1);
+        packet.putShort((short) (sequence++ & 0xFFFF));
+        packet.putShort((short) 0);       // botões
+        packet.putShort((short) 2048);    // joystick X centralizado
+        packet.putShort((short) 2048);    // joystick Y centralizado
+
+        synchronized (this) {
+            packet.putFloat(qW);
+            packet.putFloat(qX);
+            packet.putFloat(qY);
+            packet.putFloat(qZ);
+        }
+
+        // Preenche os bytes reservados até o byte 44.
+        while (packet.position() < 45) packet.put((byte) 0);
+        packet.put((byte) 0);             // flags: controle direito
+        DatagramPacket datagram = new DatagramPacket(
+                packet.array(), packet.array().length, destination, TARGET_PORT
+        );
+        socket.send(datagram);
+    }
+
+    @Override
+    public synchronized void stopReading() {
+        running = false;
+        Process p = motionProcess;
+        motionProcess = null;
+        if (p != null) {
+            p.destroy();
+            try {
+                p.getInputStream().close();
+            } catch (Exception ignored) { }
+        }
+        if (motionThread != null) motionThread.interrupt();
+        if (orientationThread != null) orientationThread.interrupt();
+        status = "Parado";
+    }
+
+    @Override
+    public String getLatest() {
+        return String.format(
+                Locale.US,
+                "RX=%d RY=%d RZ=%d | QW=%.5f QX=%.5f QY=%.5f QZ=%.5f | %s",
+                rx, ry, rz, qW, qX, qY, qZ, status
+        );
+    }
+
+    @Override
+    public void destroy() {
+        stopReading();
+    }
+
+    @Override
+    public void exit() {
+        stopReading();
+    }
+}
