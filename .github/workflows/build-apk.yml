@@ -19,9 +19,8 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-
-      - name: Extract project
-        run: unzip -q WiiMotionBridge-source.zip
+        with:
+          gradle-version: '8.9'
 
       - name: Build APK
         run: |
