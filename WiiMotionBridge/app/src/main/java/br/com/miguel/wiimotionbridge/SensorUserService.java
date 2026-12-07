@@ -485,7 +485,7 @@ public class SensorUserService extends ISensorService.Stub {
 
                   // Converte as leituras em radianos por segundo
                 float wx = (filteredY / GYRO_UNITS_PER_DPS) * DEG_TO_RAD;
-                float wy = -(filteredZ / GYRO_UNITS_PER_DPS) * DEG_TO_RAD;
+                float wy = (filteredZ / GYRO_UNITS_PER_DPS) * DEG_TO_RAD;
                 float wz = (filteredX / GYRO_UNITS_PER_DPS) * DEG_TO_RAD;
 
                     // Integração do giroscópio no quaternion
