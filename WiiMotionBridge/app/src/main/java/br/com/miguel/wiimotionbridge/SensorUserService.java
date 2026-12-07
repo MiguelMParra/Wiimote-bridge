@@ -1,121 +1,96 @@
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
 
-        } catch (Exception e) {
-            if (running) {
-                udpStatus = "UDP: erro - " + e.getMessage();
-            }
+package br.com.miguel.wiimotionbridge;
 
-        } finally {
-            if (socket != null) {
-                socket.close();
-            }
-        }
-    }
+import android.os.SystemClock;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
-    @Override
-    public String getLatest() {
+public class SensorUserService extends ISensorService.Stub {
 
-        String calibrationInfo;
+    private volatile boolean running = false;
 
-        if (calibrationDone) {
+    private Process motionProcess;
+    private Process accelProcess;
 
-            calibrationInfo = String.format(
-                    Locale.US,
+    private Thread discoveryThread;
+    private Thread motionThread;
+    private Thread accelThread;
+    private Thread orientationThread;
 
-                    "BIAS RX: %.1f | RY: %.1f | RZ: %.1f\n" +
-                    "RUIDO RX: %.1f | RY: %.1f | RZ: %.1f",
+    private final Pattern axisPattern = Pattern.compile(
+            "EV_ABS\\s+ABS_(RX|RY|RZ)\\s+([0-9a-fA-F]+)"
+    );
 
-                    biasX, biasY, biasZ,
-                    noiseX, noiseY, noiseZ
-            );
+    private volatile int rx = 0;
+    private volatile int ry = 0;
+    private volatile int rz = 0;
 
-        } else {
-            calibrationInfo =
-                    "CALIBRANDO... mantenha o controle parado";
-        }
+    private volatile int ax = 0;
+    private volatile int ay = 0;
+    private volatile int az = 0;
 
-        return String.format(
-                Locale.US,
+    private final double[] calibrationSums = new double[3];
+    private final double[] calibrationSquares = new double[3];
+    private final int[] calibrationCounts = new int[3];
 
-                "STATUS: %s\n" +
-                "%s\n\n" +
+    private volatile float biasX = 0;
+    private volatile float biasY = 0;
+    private volatile float biasZ = 0;
 
-                "MOTIONPLUS (RAW)\n" +
-                "RX: %d\n" +
-                "RY: %d\n" +
-                "RZ: %d\n\n" +
+    private volatile float noiseX = 20;
+    private volatile float noiseY = 20;
+    private volatile float noiseZ = 20;
 
-                "MOTIONPLUS (FILTRADO)\n" +
-                "RX: %.2f\n" +
-                "RY: %.2f\n" +
-                "RZ: %.2f\n\n" +
+    private volatile float filteredX = 0;
+    private volatile float filteredY = 0;
+    private volatile float filteredZ = 0;
 
-                "ACELEROMETRO\n" +
-                "AX: %d\n" +
-                "AY: %d\n" +
-                "AZ: %d\n\n" +
+    private volatile float qW = 1;
+    private volatile float qX = 0;
+    private volatile float qY = 0;
+    private volatile float qZ = 0;
 
-                "QUATERNION\n" +
-                "W: %.4f\n" +
-                "X: %.4f\n" +
-                "Y: %.4f\n" +
-                "Z: %.4f\n\n" +
+    private volatile boolean calibrationDone = false;
+    private volatile long calibrationStartMs = 0;
 
-                "%s",
+    private volatile String motionStatus = "Aguardando sensores";
+    private volatile String udpStatus = "UDP: aguardando calibração";
 
-                motionStatus,
-                udpStatus,
+    private static final long CALIBRATION_TIME_MS = 2500;
+    private static final int AXIS_LIMIT = 16000;
 
-                rx, ry, rz,
+    private static final float FILTER_ALPHA = 0.50f;
+    private static final float MIN_DEADZONE = 20f;
+    private static final float MAX_DEADZONE = 120f;
+    private static final float NOISE_MULTIPLIER = 2.5f;
 
-                filteredX, filteredY, filteredZ,
+    // Escala do driver Linux do Wii MotionPlus
+    private static final float GYRO_UNITS_PER_DPS = 167.564f;
+    private static final float DEG_TO_RAD =
+            (float) (Math.PI / 180.0);
 
-                ax, ay, az,
-
-                qW, qX, qY, qZ,
-
-                calibrationInfo
-        );
-    }
-
-    @Override
-    public synchronized void stopReading() {
-
-        running = false;
-
-        if (motionProcess != null) {
-            motionProcess.destroy();
-            motionProcess = null;
-        }
-
-        if (accelProcess != null) {
-            accelProcess.destroy();
-            accelProcess = null;
-        }
-
-        if (discoveryThread != null) {
-            discoveryThread.interrupt();
-            discoveryThread = null;
-        }
-
-        if (orientationThread != null) {
-            orientationThread.interrupt();
-            orientationThread = null;
-        }
-
-        motionStatus = "Leitura parada";
-        udpStatus = "UDP: parado";
-    }
+    // StormVR
+    private static final String TARGET_IP = "127.0.0.1";
+    private static final int TARGET_PORT = 5555;
+    private static final int PACKET_MAGIC = 0x3151424B;
+    private static final int PACKET_SIZE = 46;
 
     @Override
-    public void destroy() {
-        stopReading();
-    }
+    public synchronized void startReading() {
+        if (running) return;
 
-    @Override
-    public void exit() {
-        stopReading();
-    }
-}
+        running = true;
+
+        rx = ry = rz = 0;
+        ax = ay = az = 0;
+
+        biasX = biasY = biasZ = 0;
