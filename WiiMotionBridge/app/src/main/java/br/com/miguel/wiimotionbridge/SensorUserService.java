@@ -432,141 +432,216 @@ public class SensorUserService extends ISensorService.Stub {
         }
     }
 
-    private void orientationLoop() {
+    
+private void orientationLoop() {
 
-        DatagramSocket socket = null;
+    DatagramSocket socket = null;
 
-        try {
-            socket = new DatagramSocket();
+    try {
+        socket = new DatagramSocket();
+        InetAddress address = InetAddress.getByName(TARGET_IP);
 
-            InetAddress address = InetAddress.getByName(TARGET_IP);
+        byte[] packetData = new byte[PACKET_SIZE];
 
-            byte[] packetData = new byte[PACKET_SIZE];
+        ByteBuffer buffer = ByteBuffer.wrap(packetData)
+                .order(ByteOrder.LITTLE_ENDIAN);
 
-            ByteBuffer buffer = ByteBuffer.wrap(packetData)
-                    .order(ByteOrder.LITTLE_ENDIAN);
+        DatagramPacket packet = new DatagramPacket(
+                packetData,
+                packetData.length,
+                address,
+                TARGET_PORT
+        );
 
-            DatagramPacket packet = new DatagramPacket(
-                    packetData,
-                    packetData.length,
-                    address,
-                    TARGET_PORT
-            );
+        short sequence = 0;
+        boolean orientationStarted = false;
+        boolean gravityReferenceSet = false;
 
-            short sequence = 0;
+        long lastUpdateNs = 0;
 
-            boolean orientationStarted = false;
-            long lastUpdateNs = 0;
+        float w = 1f;
+        float x = 0f;
+        float y = 0f;
+        float z = 0f;
 
-            float w = 1;
-            float x = 0;
-            float y = 0;
-            float z = 0;
+        // Referência inicial da gravidade
+        float gravityRefX = 0f;
+        float gravityRefY = 0f;
+        float gravityRefZ = 0f;
 
-            while (running) {
+        final float ACCEL_CORRECTION = 2.0f;
 
-                if (!calibrationDone) {
-                    Thread.sleep(10);
-                    continue;
-                }
+        while (running) {
 
-                long now = SystemClock.elapsedRealtimeNanos();
+            if (!calibrationDone) {
+                Thread.sleep(10);
+                continue;
+            }
 
-                if (!orientationStarted) {
-                    lastUpdateNs = now;
-                    orientationStarted = true;
-                } else {
+            long now = SystemClock.elapsedRealtimeNanos();
 
-                    float dt = (now - lastUpdateNs) / 1_000_000_000f;
-                    lastUpdateNs = now;
+            if (!orientationStarted) {
+                lastUpdateNs = now;
+                orientationStarted = true;
+            } else {
 
-                    // Evita saltos enormes caso o aplicativo atrase
-                    dt = Math.max(0f, Math.min(dt, 0.05f));
+                float dt = (now - lastUpdateNs) / 1_000_000_000f;
+                lastUpdateNs = now;
 
-                  // Converte as leituras em radianos por segundo
+                dt = Math.max(0f, Math.min(dt, 0.05f));
+
+                // Giroscópio: mapeamento dos eixos
                 float wx = (filteredY / GYRO_UNITS_PER_DPS) * DEG_TO_RAD;
                 float wy = (filteredZ / GYRO_UNITS_PER_DPS) * DEG_TO_RAD;
                 float wz = (filteredX / GYRO_UNITS_PER_DPS) * DEG_TO_RAD;
 
-                    // Integração do giroscópio no quaternion
-                    float halfDt = 0.5f * dt;
+                // Acelerômetro no referencial do controle:
+                // AZ = roll, AY = pitch, AX = eixo restante
+                float accelX = az;
+                float accelY = ay;
+                float accelZ = ax;
 
-                    float oldW = w;
-                    float oldX = x;
-                    float oldY = y;
-                    float oldZ = z;
+                float accelMagnitude = (float) Math.sqrt(
+                        accelX * accelX +
+                        accelY * accelY +
+                        accelZ * accelZ
+                );
 
-                    w += (-oldX * wx - oldY * wy - oldZ * wz)
-                            * halfDt;
+                if (accelMagnitude > 50f) {
 
-                    x += (oldW * wx + oldY * wz - oldZ * wy)
-                            * halfDt;
+                    float measuredX = accelX / accelMagnitude;
+                    float measuredY = accelY / accelMagnitude;
+                    float measuredZ = accelZ / accelMagnitude;
 
-                    y += (oldW * wy + oldZ * wx - oldX * wz)
-                            * halfDt;
+                    // Captura a gravidade na posição inicial
+                    if (!gravityReferenceSet) {
 
-                    z += (oldW * wz + oldX * wy - oldY * wx)
-                            * halfDt;
+                        gravityRefX = measuredX;
+                        gravityRefY = measuredY;
+                        gravityRefZ = measuredZ;
 
-                    // Normaliza para manter um quaternion válido
-                    float norm = (float) Math.sqrt(
-                            w * w + x * x + y * y + z * z
-                    );
+                        gravityReferenceSet = true;
 
-                    if (norm > 0.000001f) {
-                        w /= norm;
-                        x /= norm;
-                        y /= norm;
-                        z /= norm;
+                    } else {
+
+                        // Gravidade prevista pelo quaternion atual
+                        float predictedX =
+                                (1f - 2f * (y * y + z * z)) * gravityRefX
+                                + 2f * (x * y + w * z) * gravityRefY
+                                + 2f * (x * z - w * y) * gravityRefZ;
+
+                        float predictedY =
+                                2f * (x * y - w * z) * gravityRefX
+                                + (1f - 2f * (x * x + z * z)) * gravityRefY
+                                + 2f * (y * z + w * x) * gravityRefZ;
+
+                        float predictedZ =
+                                2f * (x * z + w * y) * gravityRefX
+                                + 2f * (y * z - w * x) * gravityRefY
+                                + (1f - 2f * (x * x + y * y)) * gravityRefZ;
+
+                        // Só corrige quando a aceleração está próxima
+                        // da gravidade de referência
+                        float magnitudeRatio = accelMagnitude /
+                                Math.max(1f, 500f);
+
+                        if (magnitudeRatio > 0.5f &&
+                                magnitudeRatio < 1.5f) {
+
+                            // Erro entre gravidade medida e prevista
+                            float errorX =
+                                    measuredY * predictedZ -
+                                    measuredZ * predictedY;
+
+                            float errorY =
+                                    measuredZ * predictedX -
+                                    measuredX * predictedZ;
+
+                            float errorZ =
+                                    measuredX * predictedY -
+                                    measuredY * predictedX;
+
+                            // Correção complementar do giroscópio
+                            wx += ACCEL_CORRECTION * errorX;
+                            wy += ACCEL_CORRECTION * errorY;
+                            wz += ACCEL_CORRECTION * errorZ;
+                        }
                     }
                 }
 
-                qW = w;
-                qX = x;
-                qY = y;
-                qZ = z;
+                // Integração do quaternion
+                float halfDt = 0.5f * dt;
 
-                // Monta o pacote KBQ1 de 46 bytes
-                buffer.clear();
+                float oldW = w;
+                float oldX = x;
+                float oldY = y;
+                float oldZ = z;
 
-                buffer.putInt(PACKET_MAGIC);
-                buffer.putShort(sequence++);
-                buffer.putShort((short) 0);       // Botões
-                buffer.putShort((short) 2048);    // Analógico X
-                buffer.putShort((short) 2048);    // Analógico Y
+                w += (-oldX * wx - oldY * wy - oldZ * wz) * halfDt;
 
-                buffer.putFloat(w);
-                buffer.putFloat(x);
-                buffer.putFloat(y);
-                buffer.putFloat(z);
+                x += (oldW * wx + oldY * wz - oldZ * wy) * halfDt;
 
-                // Bytes reservados
-                buffer.position(45);
+                y += (oldW * wy + oldZ * wx - oldX * wz) * halfDt;
 
-                // Flags: 0 = controle direito
-                buffer.put((byte) 0);
+                z += (oldW * wz + oldX * wy - oldY * wx) * halfDt;
 
-                socket.send(packet);
+                // Normalização
+                float norm = (float) Math.sqrt(
+                        w * w + x * x + y * y + z * z
+                );
 
-                udpStatus = "UDP: enviando para StormVR";
-
-                Thread.sleep(10);
+                if (norm > 0.000001f) {
+                    w /= norm;
+                    x /= norm;
+                    y /= norm;
+                    z /= norm;
+                }
             }
 
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            qW = w;
+            qX = x;
+            qY = y;
+            qZ = z;
 
-        } catch (Exception e) {
-            if (running) {
-                udpStatus = "UDP: erro - " + e.getMessage();
-            }
+            // Pacote KBQ1 de 46 bytes para o StormVR
+            buffer.clear();
 
-        } finally {
-            if (socket != null) {
-                socket.close();
-            }
+            buffer.putInt(PACKET_MAGIC);
+            buffer.putShort(sequence++);
+            buffer.putShort((short) 0);
+            buffer.putShort((short) 2048);
+            buffer.putShort((short) 2048);
+
+            buffer.putFloat(w);
+            buffer.putFloat(x);
+            buffer.putFloat(y);
+            buffer.putFloat(z);
+
+            buffer.position(45);
+            buffer.put((byte) 0);
+
+            socket.send(packet);
+
+            udpStatus = "UDP: enviando para StormVR";
+
+            Thread.sleep(10);
+        }
+
+    } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+
+    } catch (Exception e) {
+        if (running) {
+            udpStatus = "UDP: erro - " + e.getMessage();
+        }
+
+    } finally {
+        if (socket != null) {
+            socket.close();
         }
     }
+}
+
 
     @Override
     public String getLatest() {
