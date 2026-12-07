@@ -483,15 +483,10 @@ public class SensorUserService extends ISensorService.Stub {
                     // Evita saltos enormes caso o aplicativo atrase
                     dt = Math.max(0f, Math.min(dt, 0.05f));
 
-                    // Converte as leituras em radianos por segundo
-                    float wx = (filteredX / GYRO_UNITS_PER_DPS)
-                            * DEG_TO_RAD;
-
-                    float wy = (filteredY / GYRO_UNITS_PER_DPS)
-                            * DEG_TO_RAD;
-
-                    float wz = (filteredZ / GYRO_UNITS_PER_DPS)
-                            * DEG_TO_RAD;
+                  // Converte as leituras em radianos por segundo
+                float wx = (filteredY / GYRO_UNITS_PER_DPS) * DEG_TO_RAD; // Roll
+                float wy = (filteredZ / GYRO_UNITS_PER_DPS) * DEG_TO_RAD; // Pitch
+                float wz = (filteredX / GYRO_UNITS_PER_DPS) * DEG_TO_RAD; // Yaw
 
                     // Integração do giroscópio no quaternion
                     float halfDt = 0.5f * dt;
