@@ -32,28 +32,40 @@ public class SensorUserService extends ISensorService.Stub {
     private volatile int ay = 0;
     private volatile int az = 0;
 
-    // Médias utilizadas para corrigir o giroscópio
-    private final long[] calibrationSums = new long[3];
+    // Dados da calibração
+    private final double[] calibrationSums = new double[3];
+    private final double[] calibrationSquares = new double[3];
     private final int[] calibrationCounts = new int[3];
 
     private volatile float biasX = 0;
     private volatile float biasY = 0;
     private volatile float biasZ = 0;
 
+    private volatile float noiseX = 20;
+    private volatile float noiseY = 20;
+    private volatile float noiseZ = 20;
+
+    private volatile float filteredX = 0;
+    private volatile float filteredY = 0;
+    private volatile float filteredZ = 0;
+
     private volatile boolean calibrationDone = false;
     private volatile long calibrationStartMs = 0;
 
-    private static final long CALIBRATION_TIME_MS = 2500;
+    private volatile String motionStatus = "Aguardando sensores";
 
+    private static final long CALIBRATION_TIME_MS = 2500;
     private static final int AXIS_LIMIT = 16000;
 
-    private volatile String motionStatus = "Aguardando sensores";
+    // Configuração do filtro
+    private static final float FILTER_ALPHA = 0.25f;
+    private static final float MIN_DEADZONE = 20f;
+    private static final float MAX_DEADZONE = 120f;
+    private static final float NOISE_MULTIPLIER = 2.5f;
 
     @Override
     public synchronized void startReading() {
-        if (running) {
-            return;
-        }
+        if (running) return;
 
         running = true;
 
@@ -62,6 +74,10 @@ public class SensorUserService extends ISensorService.Stub {
 
         biasX = biasY = biasZ = 0;
 
+        noiseX = noiseY = noiseZ = MIN_DEADZONE;
+
+        filteredX = filteredY = filteredZ = 0;
+
         calibrationDone = false;
         calibrationStartMs = 0;
 
@@ -69,6 +85,7 @@ public class SensorUserService extends ISensorService.Stub {
 
         for (int i = 0; i < 3; i++) {
             calibrationSums[i] = 0;
+            calibrationSquares[i] = 0;
             calibrationCounts[i] = 0;
         }
 
@@ -105,9 +122,7 @@ public class SensorUserService extends ISensorService.Stub {
             }
         }
 
-        if (!running) {
-            return;
-        }
+        if (!running) return;
 
         motionStatus = "Sensores encontrados";
 
@@ -153,7 +168,7 @@ public class SensorUserService extends ISensorService.Stub {
             }
 
         } catch (Exception e) {
-            // Tenta novamente na próxima busca
+            // Tenta novamente
         } finally {
             if (process != null) {
                 process.destroy();
@@ -201,9 +216,7 @@ public class SensorUserService extends ISensorService.Stub {
 
                 Matcher matcher = axisPattern.matcher(line);
 
-                if (!matcher.find()) {
-                    continue;
-                }
+                if (!matcher.find()) continue;
 
                 String axis = matcher.group(1);
                 String hexValue = matcher.group(2);
@@ -236,7 +249,6 @@ public class SensorUserService extends ISensorService.Stub {
 
     private synchronized void updateMotion(String axis, int value) {
 
-        // Ignora valores fora dos limites informados pelo dispositivo
         if (value < -AXIS_LIMIT || value > AXIS_LIMIT) {
             return;
         }
@@ -265,38 +277,113 @@ public class SensorUserService extends ISensorService.Stub {
 
         long now = SystemClock.elapsedRealtime();
 
-        // Calcula a média inicial enquanto o controle está parado
+        // Calibração inicial
         if (!calibrationDone) {
 
             calibrationSums[index] += value;
+            calibrationSquares[index] += (double) value * value;
             calibrationCounts[index]++;
 
             if (now - calibrationStartMs >= CALIBRATION_TIME_MS) {
                 finishCalibration();
             }
+
+            return;
         }
+
+        // Corrige o ponto zero
+        float corrected;
+
+        switch (index) {
+            case 0:
+                corrected = value - biasX;
+                filteredX = applyFilter(
+                        corrected, filteredX, noiseX
+                );
+                break;
+
+            case 1:
+                corrected = value - biasY;
+                filteredY = applyFilter(
+                        corrected, filteredY, noiseY
+                );
+                break;
+
+            case 2:
+                corrected = value - biasZ;
+                filteredZ = applyFilter(
+                        corrected, filteredZ, noiseZ
+                );
+                break;
+        }
+    }
+
+    private float applyFilter(
+            float value,
+            float previous,
+            float noise
+    ) {
+
+        // Remove pequenas oscilações próximas do ponto zero
+        if (Math.abs(value) <= noise) {
+            value = 0;
+        }
+
+        // Suavização
+        return previous + FILTER_ALPHA * (value - previous);
     }
 
     private void finishCalibration() {
 
-        if (calibrationDone) {
-            return;
+        if (calibrationDone) return;
+
+        float[] biases = new float[3];
+        float[] noises = new float[3];
+
+        for (int i = 0; i < 3; i++) {
+
+            if (calibrationCounts[i] > 0) {
+
+                double mean =
+                        calibrationSums[i] / calibrationCounts[i];
+
+                double meanSquare =
+                        calibrationSquares[i] / calibrationCounts[i];
+
+                double variance = meanSquare - mean * mean;
+
+                // Protege contra pequenos erros de arredondamento
+                variance = Math.max(0, variance);
+
+                double deviation = Math.sqrt(variance);
+
+                biases[i] = (float) mean;
+
+                noises[i] = Math.max(
+                        MIN_DEADZONE,
+                        Math.min(
+                                MAX_DEADZONE,
+                                (float) (deviation * NOISE_MULTIPLIER)
+                        )
+                );
+
+            } else {
+                biases[i] = 0;
+                noises[i] = MIN_DEADZONE;
+            }
         }
 
-        if (calibrationCounts[0] > 0) {
-            biasX = (float) calibrationSums[0] /
-                    calibrationCounts[0];
-        }
+        biasX = biases[0];
+        biasY = biases[1];
+        biasZ = biases[2];
 
-        if (calibrationCounts[1] > 0) {
-            biasY = (float) calibrationSums[1] /
-                    calibrationCounts[1];
-        }
+        noiseX = noises[0];
+        noiseY = noises[1];
+        noiseZ = noises[2];
 
-        if (calibrationCounts[2] > 0) {
-            biasZ = (float) calibrationSums[2] /
-                    calibrationCounts[2];
-        }
+        filteredX = 0;
+        filteredY = 0;
+        filteredZ = 0;
 
         calibrationDone = true;
         motionStatus = "Calibração concluída";
@@ -322,20 +409,23 @@ public class SensorUserService extends ISensorService.Stub {
     @Override
     public String getLatest() {
 
-        float correctedX = rx - biasX;
-        float correctedY = ry - biasY;
-        float correctedZ = rz - biasZ;
-
         String calibrationInfo;
 
         if (calibrationDone) {
+
             calibrationInfo = String.format(
                     Locale.US,
-                    "BIAS RX: %.1f | RY: %.1f | RZ: %.1f",
-                    biasX, biasY, biasZ
+
+                    "BIAS RX: %.1f | RY: %.1f | RZ: %.1f\n" +
+                    "RUIDO RX: %.1f | RY: %.1f | RZ: %.1f",
+
+                    biasX, biasY, biasZ,
+                    noiseX, noiseY, noiseZ
             );
+
         } else {
-            calibrationInfo = "CALIBRANDO... mantenha o controle parado";
+            calibrationInfo =
+                    "CALIBRANDO... mantenha o controle parado";
         }
 
         return String.format(
@@ -348,10 +438,10 @@ public class SensorUserService extends ISensorService.Stub {
                 "RY: %d\n" +
                 "RZ: %d\n\n" +
 
-                "MOTIONPLUS (CORRIGIDO)\n" +
-                "RX: %.1f\n" +
-                "RY: %.1f\n" +
-                "RZ: %.1f\n\n" +
+                "MOTIONPLUS (FILTRADO)\n" +
+                "RX: %.2f\n" +
+                "RY: %.2f\n" +
+                "RZ: %.2f\n\n" +
 
                 "ACELEROMETRO\n" +
                 "AX: %d\n" +
@@ -364,7 +454,7 @@ public class SensorUserService extends ISensorService.Stub {
 
                 rx, ry, rz,
 
-                correctedX, correctedY, correctedZ,
+                filteredX, filteredY, filteredZ,
 
                 ax, ay, az,
 
@@ -374,6 +464,7 @@ public class SensorUserService extends ISensorService.Stub {
 
     @Override
     public synchronized void stopReading() {
+
         running = false;
 
         if (motionProcess != null) {
