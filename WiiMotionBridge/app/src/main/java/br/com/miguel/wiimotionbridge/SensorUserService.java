@@ -1,206 +1,380 @@
 
 package br.com.miguel.wiimotionbridge;
 
+import android.os.SystemClock;
+
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class SensorUserService extends ISensorService.Stub {
 
-    private static final Pattern AXIS = Pattern.compile(
-        "EV_ABS\\s+ABS_(RX|RY|RZ)\\s+([0-9a-fA-F]+)"
-    );
-
-    private volatile boolean reading = false;
-    private volatile String latest = "Aguardando sensores...";
+    private volatile boolean running = false;
 
     private Process motionProcess;
     private Process accelProcess;
 
-    private volatile int rx, ry, rz;
-    private volatile int ax, ay, az;
+    private Thread discoveryThread;
+    private Thread motionThread;
+    private Thread accelThread;
 
-    private final int[] min = {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE};
-    private final int[] max = {Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
+    private final Pattern axisPattern = Pattern.compile(
+            "EV_ABS\\s+ABS_(RX|RY|RZ)\\s+([0-9a-fA-F]+)"
+    );
 
-    private String findDevice(String expectedName) throws Exception {
-        Process p = new ProcessBuilder(
-            "/system/bin/getevent", "-lp"
-        ).redirectErrorStream(true).start();
+    private volatile int rx = 0;
+    private volatile int ry = 0;
+    private volatile int rz = 0;
 
-        BufferedReader reader = new BufferedReader(
-            new InputStreamReader(p.getInputStream())
-        );
+    private volatile int ax = 0;
+    private volatile int ay = 0;
+    private volatile int az = 0;
 
-        String line;
-        String currentPath = null;
+    // Médias utilizadas para corrigir o giroscópio
+    private final long[] calibrationSums = new long[3];
+    private final int[] calibrationCounts = new int[3];
 
-        while ((line = reader.readLine()) != null) {
-            if (line.startsWith("add device")) {
-                currentPath = line.substring(
-                    line.indexOf(":") + 2
-                ).trim();
-            }
+    private volatile float biasX = 0;
+    private volatile float biasY = 0;
+    private volatile float biasZ = 0;
 
-            if (line.contains("name:") && line.contains(expectedName)) {
-                reader.close();
-                p.destroy();
-                return currentPath;
-            }
-        }
+    private volatile boolean calibrationDone = false;
+    private volatile long calibrationStartMs = 0;
 
-        reader.close();
-        p.destroy();
-        return null;
-    }
+    private static final long CALIBRATION_TIME_MS = 2500;
 
-    private void resetCalibration() {
-        synchronized (min) {
-            for (int i = 0; i < 3; i++) {
-                min[i] = Integer.MAX_VALUE;
-                max[i] = Integer.MIN_VALUE;
-            }
-        }
-    }
+    private static final int AXIS_LIMIT = 16000;
 
-    private void updateCalibration(String axis, int value) {
-        int index = axis.equals("RX") ? 0 : axis.equals("RY") ? 1 : 2;
-
-        synchronized (min) {
-            if (value < min[index]) min[index] = value;
-            if (value > max[index]) max[index] = value;
-        }
-    }
-
-    private String calibrationText() {
-        synchronized (min) {
-            String[] names = {"RX", "RY", "RZ"};
-            StringBuilder result = new StringBuilder();
-
-            for (int i = 0; i < 3; i++) {
-                result.append(names[i])
-                    .append(": mínimo ")
-                    .append(min[i] == Integer.MAX_VALUE ? "--" : min[i])
-                    .append(" | máximo ")
-                    .append(max[i] == Integer.MIN_VALUE ? "--" : max[i])
-                    .append("\n");
-            }
-
-            return result.toString();
-        }
-    }
-
-    private void updateDisplay() {
-        latest =
-            "MOTIONPLUS\n" +
-            "RX: " + rx + "\n" +
-            "RY: " + ry + "\n" +
-            "RZ: " + rz + "\n\n" +
-            "ACELERÔMETRO\n" +
-            "AX: " + ax + "\n" +
-            "AY: " + ay + "\n" +
-            "AZ: " + az + "\n\n" +
-            "CALIBRAÇÃO MOTIONPLUS\n" +
-            calibrationText();
-    }
+    private volatile String motionStatus = "Aguardando sensores";
 
     @Override
     public synchronized void startReading() {
-        if (reading) return;
+        if (running) {
+            return;
+        }
 
-        try {
-            resetCalibration();
+        running = true;
 
-            String motion = findDevice(
-                "Nintendo Wii Remote Motion Plus"
-            );
+        rx = ry = rz = 0;
+        ax = ay = az = 0;
 
-            String accel = findDevice(
-                "Nintendo Wii Remote Accelerometer"
-            );
+        biasX = biasY = biasZ = 0;
 
-            if (motion == null || accel == null) {
-                latest = "Sensores não encontrados.\nMotionPlus: "
-                    + motion + "\nAcelerômetro: " + accel;
-                return;
+        calibrationDone = false;
+        calibrationStartMs = 0;
+
+        motionStatus = "Procurando controles...";
+
+        for (int i = 0; i < 3; i++) {
+            calibrationSums[i] = 0;
+            calibrationCounts[i] = 0;
+        }
+
+        discoveryThread = new Thread(this::discoverDevices);
+        discoveryThread.start();
+    }
+
+    private void discoverDevices() {
+        String motionPath = null;
+        String accelPath = null;
+
+        while (running && (motionPath == null || accelPath == null)) {
+
+            if (motionPath == null) {
+                motionPath = findDevice(
+                        "Nintendo Wii Remote Motion Plus"
+                );
             }
 
-            motionProcess = new ProcessBuilder(
-                "/system/bin/getevent", "-lt", motion
+            if (accelPath == null) {
+                accelPath = findDevice(
+                        "Nintendo Wii Remote Accelerometer"
+                );
+            }
+
+            if (motionPath == null || accelPath == null) {
+                motionStatus = "Procurando MotionPlus e acelerômetro...";
+
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }
+
+        if (!running) {
+            return;
+        }
+
+        motionStatus = "Sensores encontrados";
+
+        startMotionReader(motionPath);
+        startAccelReader(accelPath);
+    }
+
+    private String findDevice(String expectedName) {
+        Process process = null;
+
+        try {
+            process = new ProcessBuilder(
+                    "/system/bin/getevent",
+                    "-lp"
             ).redirectErrorStream(true).start();
 
-            accelProcess = new ProcessBuilder(
-                "/system/bin/getevent", "-lt", accel
-            ).redirectErrorStream(true).start();
-
-            reading = true;
-
-            latest = "Sensores encontrados!\nMotionPlus: "
-                + motion + "\nAcelerômetro: " + accel;
-
-            Thread motionThread = new Thread(
-                () -> readLoop(motionProcess, true)
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream())
             );
 
-            Thread accelThread = new Thread(
-                () -> readLoop(accelProcess, false)
+            String currentPath = null;
+            String line;
+
+            Pattern devicePattern = Pattern.compile(
+                    "add device \\d+:\\s*(/dev/input/event\\d+)"
             );
 
-            motionThread.start();
-            accelThread.start();
+            while (running && (line = reader.readLine()) != null) {
+
+                Matcher deviceMatcher = devicePattern.matcher(line);
+
+                if (deviceMatcher.find()) {
+                    currentPath = deviceMatcher.group(1);
+                }
+
+                if (line.contains("name:") &&
+                        line.contains(expectedName) &&
+                        currentPath != null) {
+
+                    process.destroy();
+                    return currentPath;
+                }
+            }
 
         } catch (Exception e) {
-            stopReading();
-            latest = "Erro: " + e;
+            // Tenta novamente na próxima busca
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
+        }
+
+        return null;
+    }
+
+    private void startMotionReader(String path) {
+        motionThread = new Thread(() -> readLoop(path, true));
+        motionThread.start();
+    }
+
+    private void startAccelReader(String path) {
+        accelThread = new Thread(() -> readLoop(path, false));
+        accelThread.start();
+    }
+
+    private void readLoop(String path, boolean isMotion) {
+        Process process = null;
+
+        try {
+            process = new ProcessBuilder(
+                    "/system/bin/getevent",
+                    "-lt",
+                    path
+            ).redirectErrorStream(true).start();
+
+            if (isMotion) {
+                motionProcess = process;
+                calibrationStartMs = SystemClock.elapsedRealtime();
+                motionStatus = "Calibrando: mantenha parado";
+            } else {
+                accelProcess = process;
+            }
+
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream())
+            );
+
+            String line;
+
+            while (running && (line = reader.readLine()) != null) {
+
+                Matcher matcher = axisPattern.matcher(line);
+
+                if (!matcher.find()) {
+                    continue;
+                }
+
+                String axis = matcher.group(1);
+                String hexValue = matcher.group(2);
+
+                int value;
+
+                try {
+                    value = (int) Long.parseLong(hexValue, 16);
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+
+                if (isMotion) {
+                    updateMotion(axis, value);
+                } else {
+                    updateAccel(axis, value);
+                }
+            }
+
+        } catch (Exception e) {
+            if (running) {
+                motionStatus = "Erro ao ler sensor";
+            }
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
         }
     }
 
-    private void readLoop(Process process, boolean isMotion) {
-        try (BufferedReader reader = new BufferedReader(
-            new InputStreamReader(process.getInputStream())
-        )) {
-            String line;
+    private synchronized void updateMotion(String axis, int value) {
 
-            while (reading && (line = reader.readLine()) != null) {
-                Matcher matcher = AXIS.matcher(line);
-
-                if (!matcher.find()) continue;
-
-                int value = (int) Long.parseLong(
-                    matcher.group(2), 16
-                );
-
-                String axis = matcher.group(1);
-
-                if (isMotion) {
-                    switch (axis) {
-                        case "RX": rx = value; break;
-                        case "RY": ry = value; break;
-                        case "RZ": rz = value; break;
-                    }
-
-                    updateCalibration(axis, value);
-
-                } else {
-                    switch (axis) {
-                        case "RX": ax = value; break;
-                        case "RY": ay = value; break;
-                        case "RZ": az = value; break;
-                    }
-                }
-
-                updateDisplay();
-            }
-
-        } catch (Exception e) {
-            if (reading) latest += "\nErro: " + e.getMessage();
+        // Ignora valores fora dos limites informados pelo dispositivo
+        if (value < -AXIS_LIMIT || value > AXIS_LIMIT) {
+            return;
         }
+
+        int index;
+
+        switch (axis) {
+            case "RX":
+                rx = value;
+                index = 0;
+                break;
+
+            case "RY":
+                ry = value;
+                index = 1;
+                break;
+
+            case "RZ":
+                rz = value;
+                index = 2;
+                break;
+
+            default:
+                return;
+        }
+
+        long now = SystemClock.elapsedRealtime();
+
+        // Calcula a média inicial enquanto o controle está parado
+        if (!calibrationDone) {
+
+            calibrationSums[index] += value;
+            calibrationCounts[index]++;
+
+            if (now - calibrationStartMs >= CALIBRATION_TIME_MS) {
+                finishCalibration();
+            }
+        }
+    }
+
+    private void finishCalibration() {
+
+        if (calibrationDone) {
+            return;
+        }
+
+        if (calibrationCounts[0] > 0) {
+            biasX = (float) calibrationSums[0] /
+                    calibrationCounts[0];
+        }
+
+        if (calibrationCounts[1] > 0) {
+            biasY = (float) calibrationSums[1] /
+                    calibrationCounts[1];
+        }
+
+        if (calibrationCounts[2] > 0) {
+            biasZ = (float) calibrationSums[2] /
+                    calibrationCounts[2];
+        }
+
+        calibrationDone = true;
+        motionStatus = "Calibração concluída";
+    }
+
+    private void updateAccel(String axis, int value) {
+
+        switch (axis) {
+            case "RX":
+                ax = value;
+                break;
+
+            case "RY":
+                ay = value;
+                break;
+
+            case "RZ":
+                az = value;
+                break;
+        }
+    }
+
+    @Override
+    public String getLatest() {
+
+        float correctedX = rx - biasX;
+        float correctedY = ry - biasY;
+        float correctedZ = rz - biasZ;
+
+        String calibrationInfo;
+
+        if (calibrationDone) {
+            calibrationInfo = String.format(
+                    Locale.US,
+                    "BIAS RX: %.1f | RY: %.1f | RZ: %.1f",
+                    biasX, biasY, biasZ
+            );
+        } else {
+            calibrationInfo = "CALIBRANDO... mantenha o controle parado";
+        }
+
+        return String.format(
+                Locale.US,
+
+                "STATUS: %s\n\n" +
+
+                "MOTIONPLUS (RAW)\n" +
+                "RX: %d\n" +
+                "RY: %d\n" +
+                "RZ: %d\n\n" +
+
+                "MOTIONPLUS (CORRIGIDO)\n" +
+                "RX: %.1f\n" +
+                "RY: %.1f\n" +
+                "RZ: %.1f\n\n" +
+
+                "ACELEROMETRO\n" +
+                "AX: %d\n" +
+                "AY: %d\n" +
+                "AZ: %d\n\n" +
+
+                "%s",
+
+                motionStatus,
+
+                rx, ry, rz,
+
+                correctedX, correctedY, correctedZ,
+
+                ax, ay, az,
+
+                calibrationInfo
+        );
     }
 
     @Override
     public synchronized void stopReading() {
-        reading = false;
+        running = false;
 
         if (motionProcess != null) {
             motionProcess.destroy();
@@ -212,23 +386,21 @@ public class SensorUserService extends ISensorService.Stub {
             accelProcess = null;
         }
 
-        latest = "Leitura parada.\n\nCALIBRAÇÃO MOTIONPLUS\n"
-            + calibrationText();
-    }
+        if (discoveryThread != null) {
+            discoveryThread.interrupt();
+            discoveryThread = null;
+        }
 
-    @Override
-    public String getLatest() {
-        return latest;
+        motionStatus = "Leitura parada";
     }
 
     @Override
     public void destroy() {
         stopReading();
-        System.exit(0);
     }
 
     @Override
     public void exit() {
-        destroy();
+        stopReading();
     }
 }
