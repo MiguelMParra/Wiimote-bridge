@@ -1,3 +1,4 @@
+
 plugins {
     id 'com.android.application'
 }
@@ -5,6 +6,10 @@ plugins {
 android {
     namespace 'br.com.miguel.wiimotionbridge'
     compileSdk 35
+
+    buildFeatures {
+        aidl true
+    }
 
     defaultConfig {
         applicationId 'br.com.miguel.wiimotionbridge'
