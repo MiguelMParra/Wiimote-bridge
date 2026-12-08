@@ -27,7 +27,6 @@ public class SensorUserService extends ISensorService.Stub {
 
     private static final float GYRO_UNITS_PER_DPS = 167.564f;
     private static final float DEG_TO_RAD = (float) (Math.PI / 180.0);
-    private static final float RAD_TO_DEG = (float) (180.0 / Math.PI);
 
     private static final long CALIBRATION_MS = 3000L;
     private static final long SEND_INTERVAL_MS = 10L;
@@ -147,21 +146,53 @@ public class SensorUserService extends ISensorService.Stub {
     private void discoverAndStartReaders() {
         try {
             List<InputDevice> devices = listInputDevices();
+            InputDevice bestAccel = null;
+            InputDevice fallbackAccel = null;
+            int bestAccelScore = 0;
+            int fallbackAccelCount = 0;
+
             for (InputDevice d : devices) {
                 String n = d.name.toLowerCase(Locale.ROOT);
                 if (motionDevice.isEmpty() && n.contains("motion") && n.contains("plus")) {
                     motionDevice = d.path;
                 }
-                if (accelDevice.isEmpty() && n.contains("accelerometer")) {
-                    accelDevice = d.path;
+
+                if (n.contains("accelerometer")) {
+                    fallbackAccel = d;
+                    fallbackAccelCount++;
+                    // Prefer an explicitly named Wii/Nintendo sensor over generic/phone sensors.
+                    int score = (n.contains("wii") || n.contains("nintendo")) ? 2 :
+                            (n.contains("remote") ? 1 : 0);
+                    if (score > bestAccelScore) {
+                        bestAccel = d;
+                        bestAccelScore = score;
+                    }
                 }
+            }
+
+            if (bestAccel != null) {
+                accelDevice = bestAccel.path;
+            } else if (fallbackAccelCount == 1 && fallbackAccel != null) {
+                // Safe fallback only when there is exactly one accelerometer device.
+                accelDevice = fallbackAccel.path;
             }
             if (motionDevice.isEmpty()) {
                 status = "MotionPlus nao encontrado pelo nome";
                 return;
             }
+
+            synchronized (this) {
+                calibrationStartNs = SystemClock.elapsedRealtimeNanos();
+                sumRx = sumRy = sumRz = 0.0;
+                countRx = countRy = countRz = 0;
+                sumGravityX = sumGravityY = sumGravityZ = sumGravityMagnitude = 0.0;
+                gravitySamples = 0;
+                calibrated = false;
+                gravityCalibrated = false;
+            }
+
             if (accelDevice.isEmpty()) {
-                status = "MotionPlus encontrado; acelerometro nao encontrado";
+                status = "MotionPlus encontrado; acelerometro do Wii Remote nao identificado";
             } else {
                 status = "Sensores encontrados; mantenha o Wii Remote parado para calibrar";
                 accelThread = new Thread(() -> readAccelerometer(accelDevice), "WiiMotion-Accelerometer");
